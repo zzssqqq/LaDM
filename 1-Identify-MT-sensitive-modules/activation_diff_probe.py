@@ -124,16 +124,21 @@ class ActivationCollector:
             
             self.reset()
             
-            # Template application
-            chat_tokens = self.tokenizer.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
-            chat_ids = self.tokenizer.apply_chat_template(chat, tokenize=True, add_generation_prompt=True)
+
+            chat_str = self.tokenizer.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
             
-            self.data_idx = self.find_output_start_idx(chat_ids)
-            input_ids = self.tokenizer(chat_tokens, return_tensors='pt').to(self.device)
+
+            chat_ids_list = self.tokenizer.apply_chat_template(chat, tokenize=True, add_generation_prompt=True)
+            self.data_idx = self.find_output_start_idx(chat_ids_list)
+            
+            inputs_dict = self.tokenizer(chat_str, return_tensors='pt')
+            
+            input_tensor = inputs_dict["input_ids"].to(self.device)
+            mask_tensor = inputs_dict["attention_mask"].to(self.device)
 
             self.save_flag = True
             with torch.inference_mode():
-                _ = self.model(**input_ids)
+                _ = self.model(input_ids=input_tensor, attention_mask=mask_tensor)
             
             # Normalize
             avg = []
@@ -148,7 +153,6 @@ class ActivationCollector:
             res_data.append(data)
             
         return res_data
-
 
 # ==========================================================
 # 2. Analysis & Export
