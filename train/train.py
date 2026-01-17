@@ -1,153 +1,151 @@
-# train.py
-import os
-import json
-import argparse
-import logging
 import torch
-from torch.utils.data import DataLoader
-from torch.optim import AdamW
-from transformers import (
-    AutoTokenizer,
-    AutoModelForCausalLM,
-    get_linear_schedule_with_warmup,
-)
-from peft import LoraConfig, get_peft_model, TaskType
-from accelerate import Accelerator
+import torch.nn as nn
+import json
+import logging
+from typing import Tuple, List
 
-# Import local modules
-from utils import setup_logging, seed_everything, save_config
-from dataset import ParallelTranslateDataset, data_collator
-from modeling_ladm import DualAdaptiveLanguageModulation
-
-def main():
-    parser = argparse.ArgumentParser(description="LaDM + LoRA Fine-tuning")
-    
-    # Paths
-    parser.add_argument("--model_path", type=str, required=True, help="Base model path")
-    parser.add_argument("--src_file", type=str, required=True, help="Source text file")
-    parser.add_argument("--tgt_file", type=str, required=True, help="Target text file")
-    parser.add_argument("--deltaR_path", type=str, required=True, help="Delta R analysis JSON")
-    parser.add_argument("--output_dir", type=str, required=True, help="Output directory")
-
-    # Hyperparams
-    parser.add_argument("--num_train_epochs", type=int, default=3)
-    parser.add_argument("--batch_size", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=2e-5)
-    parser.add_argument("--gate_lr", type=float, default=1e-4)
-    parser.add_argument("--seed", type=int, default=42)
-
-    # LaDM Specifics
-    parser.add_argument("--top_k", type=int, default=3)
-    parser.add_argument("--boost_range", type=str, default="1.02,1.06")
-    parser.add_argument("--mute_range", type=str, default="0.90,0.95")
-    parser.add_argument("--gate_l2", type=float, default=0.01)
-
-    args = parser.parse_args()
-
-    # 1. Setup
-    setup_logging(args.output_dir)
-    seed_everything(args.seed)
-    save_config(args, args.output_dir)
-    accelerator = Accelerator()
-
-    # 2. Data
-    tokenizer = AutoTokenizer.from_pretrained(args.model_path, use_fast=True)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
+class DualAdaptiveLanguageModulation(nn.Module):
+    """
+    Bidirectional Learnable Language Modulation (Hook Injection Version):
+    Directly replaces mlp.forward of internal model layers without changing the external model structure.
+    """
+    def __init__(
+        self,
+        model,
+        deltaR_path: str,
+        top_k: int = 3,
+        init_gate_logit_pos: float = -0.3,
+        init_gate_logit_neg: float = -1.0,
+        boost_range: Tuple[float, float] = (1.03, 1.07),
+        mute_range: Tuple[float, float] = (0.91, 0.96),
+        modulation_mode: str = "both",
+    ):
+        super().__init__()
+        self.model = model
+        self.boost_range = boost_range
+        self.mute_range = mute_range
+        self.modulation_mode = modulation_mode.lower().strip()
         
-    dataset = ParallelTranslateDataset(args.src_file, args.tgt_file, tokenizer)
-    dataloader = DataLoader(
-        dataset, 
-        batch_size=args.batch_size, 
-        shuffle=True, 
-        collate_fn=lambda b: data_collator(b, tokenizer.pad_token_id),
-        num_workers=4
-    )
 
-    # 3. Model & Wrapper
-    logging.info("Loading Model...")
-    base_model = AutoModelForCausalLM.from_pretrained(
-        args.model_path,
-        torch_dtype=torch.bfloat16,
-        trust_remote_code=True
-    )
+        with open(deltaR_path, "r", encoding="utf-8") as f:
+            raw_data = json.load(f)
+        
+        delta_R = []
+        
+        # Case 1: Your JSON format (contains layer_wise_details)
+        if isinstance(raw_data, dict) and "layer_wise_details" in raw_data:
+            details = raw_data["layer_wise_details"]
+            # Ensure sorting by layer_idx
+            details.sort(key=lambda x: x["layer_idx"])
+            # Extract delta_R values
+            delta_R = [float(item["delta_R"]) for item in details]
+            logging.info(f"Loaded {len(delta_R)} layers from 'layer_wise_details'")
 
-    ladm_wrapper = DualAdaptiveLanguageModulation(
-        base_model,
-        args.deltaR_path,
-        top_k=args.top_k,
-        boost_range=tuple(map(float, args.boost_range.split(","))),
-        mute_range=tuple(map(float, args.mute_range.split(",")))
-    )
+        # Case 2: Simple dictionary format {"0": 0.5, "1": -0.2}
+        elif isinstance(raw_data, dict):
+            try:
+                # Try to convert keys to int and sort
+                sorted_keys = sorted(raw_data.keys(), key=lambda x: int(x))
+                delta_R = [float(raw_data[k]) for k in sorted_keys]
+            except ValueError:
+                # Fallback: If keys are not numbers, this might not be the dict we are looking for
+                logging.error(f"JSON format error: keys are not integers and no 'layer_wise_details' found.")
+                raise ValueError("Invalid JSON format for Delta R")
 
-    # 4. LoRA
-    peft_config = LoraConfig(
-        r=16, lora_alpha=32, lora_dropout=0.05, bias="none", task_type=TaskType.CAUSAL_LM,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
-    )
-    # Apply LoRA to the underlying model
-    model = get_peft_model(ladm_wrapper.model, peft_config)
-    model.print_trainable_parameters()
-
-    # 5. Optimizer (Split Groups)
-    gate_params = [p for n, p in model.named_parameters() if p.requires_grad and "gate_logits" in n]
-    other_params = [p for n, p in model.named_parameters() if p.requires_grad and "gate_logits" not in n]
-
-    optimizer = AdamW([
-        {"params": other_params, "lr": args.lr},
-        {"params": gate_params, "lr": args.gate_lr}
-    ])
-    
-    total_steps = len(dataloader) * args.num_train_epochs
-    scheduler = get_linear_schedule_with_warmup(optimizer, 100, total_steps)
-
-    model, optimizer, dataloader, scheduler = accelerator.prepare(
-        model, optimizer, dataloader, scheduler
-    )
-
-    # 6. Training Loop
-    logging.info("🚀 Starting Training...")
-    global_step = 0
-    gate_history = []
-
-    model.train()
-    for epoch in range(1, args.num_train_epochs + 1):
-        epoch_loss = 0
-        for batch in dataloader:
-            outputs = model(**batch)
-            loss = outputs.loss
-
-            # L2 Reg on Gates
-            if args.gate_l2 > 0:
-                loss += args.gate_l2 * sum(p.pow(2).mean() for p in gate_params)
-
-            accelerator.backward(loss)
-            optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad()
-
-            epoch_loss += loss.item()
-            global_step += 1
+        # Case 3: Simple list format [0.5, -0.2, ...]
+        elif isinstance(raw_data, list):
+            delta_R = [float(x) for x in raw_data]
             
-            if global_step % 50 == 0:
-                logging.info(f"Epoch {epoch} | Step {global_step} | Loss: {loss.item():.4f}")
+        else:
+            raise ValueError(f"Unsupported DeltaR JSON structure: {type(raw_data)}")
 
-        # Epoch End
-        avg_loss = epoch_loss / len(dataloader)
-        gate_stats = ladm_wrapper.get_gate_stats()
-        gate_history.append({"epoch": epoch, "stats": gate_stats})
+        self.delta_R = delta_R
+        num_layers = len(delta_R)
         
-        logging.info(f"✅ Epoch {epoch} Done | Avg Loss: {avg_loss:.4f}")
-        
-        # Save Gate History
-        with open(os.path.join(args.output_dir, "gate_history.json"), "w") as f:
-            json.dump(gate_history, f, indent=2)
+        # ======================================================
 
-        # Save Checkpoint
-        accelerator.wait_for_everyone()
-        save_path = os.path.join(args.output_dir, f"checkpoint-epoch-{epoch}")
-        accelerator.unwrap_model(model).save_pretrained(save_path)
-        tokenizer.save_pretrained(save_path)
+        # Classify layer indices
+        pos_layers = [i for i, v in enumerate(delta_R) if v > 0]
+        neg_layers = [i for i, v in enumerate(delta_R) if v < 0]
 
-if __name__ == "__main__":
-    main()
+        pos_top = sorted(pos_layers, key=lambda i: delta_R[i], reverse=True)[:top_k]
+        neg_top = sorted(neg_layers, key=lambda i: delta_R[i])[:top_k]
+
+        if self.modulation_mode == "positive":
+            selected_idx = list(dict.fromkeys(pos_top))
+        elif self.modulation_mode == "negative":
+            selected_idx = list(dict.fromkeys(neg_top))
+        else:  # both
+            selected_idx = list(dict.fromkeys(pos_top + neg_top))
+
+        # Initialize trainable gates
+        gate_list = []
+        for i in range(num_layers):
+            if i in selected_idx:
+                if delta_R[i] > 0:
+                    p = nn.Parameter(torch.tensor(init_gate_logit_pos))
+                else:
+                    p = nn.Parameter(torch.tensor(init_gate_logit_neg))
+            else:
+                p = nn.Parameter(torch.tensor(-20.0), requires_grad=False)
+            gate_list.append(p)
+        self.language_mod_gate_logits = nn.ParameterList(gate_list)
+
+        # Record selected layers
+        self.selected_idx = selected_idx
+        self.pos_top = pos_top
+        self.neg_top = neg_top
+
+        # Buffer for recording scale
+        self._layer_scale_buffers = {}
+
+        # ======================================================
+        # Core Hook Injection Logic
+        # ======================================================
+        for idx in selected_idx:
+            orig_forward = self.model.model.layers[idx].mlp.forward
+            delta_val = delta_R[idx]
+
+            # Closure function
+            def make_modulated_forward(orig_forward, layer_idx, delta_val):
+                def modulated_forward(x):
+                    gate_logit = self.language_mod_gate_logits[layer_idx]
+                    g = torch.sigmoid(gate_logit)
+                    
+                    if delta_val > 0 and self.modulation_mode in ["positive", "both"]:
+                        lo, hi = self.boost_range
+                        scale = lo + (hi - lo) * g
+                    elif delta_val < 0 and self.modulation_mode in ["negative", "both"]:
+                        lo, hi = self.mute_range
+                        scale = hi - (hi - lo) * g
+                    else:
+                        scale = torch.tensor(1.0, dtype=x.dtype, device=x.device)
+                    
+                    # Save the latest scale (only for log sampling)
+                    self._layer_scale_buffers[layer_idx] = float(scale.detach().cpu())
+                    return orig_forward(x) * scale
+                return modulated_forward
+
+            self.model.model.layers[idx].mlp.forward = make_modulated_forward(
+                orig_forward, idx, delta_val
+            )
+
+        logging.info(f"LaDM Hook Applied. Selected layers: {selected_idx}")
+
+    def forward(self, *args, **kwargs):
+        # Directly call the internal model because forward has been modified by the Hook
+        return self.model(*args, **kwargs)
+
+    def get_model(self):
+        return self.model
+
+    @torch.no_grad()
+    def snapshot_gates_and_scales(self):
+        gates = [None] * len(self.language_mod_gate_logits)
+        scales = [None] * len(self.language_mod_gate_logits)
+        for i, p in enumerate(self.language_mod_gate_logits):
+            if p.requires_grad:
+                g = torch.sigmoid(p).item()
+                gates[i] = g
+                scales[i] = self._layer_scale_buffers.get(i, None)
+        return gates, scales
